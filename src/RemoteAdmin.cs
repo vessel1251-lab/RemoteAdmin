@@ -143,6 +143,38 @@ namespace RemoteAdmin
             return "Monitor " + Number(s.DeviceName) + "  (" + s.Bounds.Width + "x" + s.Bounds.Height + (s.Primary ? ", main" : "") + ")";
         }
 
+        // big number on each given screen for a few seconds (like Windows "Identify")
+        public static void Identify(IEnumerable<Screen> screens, Func<Screen, string> caption)
+        {
+            float k;
+            using (var tmp = new Form()) using (var g = tmp.CreateGraphics()) k = g.DpiX / 96f;
+            foreach (var s in screens)
+            {
+                var f = new Form
+                {
+                    FormBorderStyle = FormBorderStyle.None, ShowInTaskbar = false, TopMost = true,
+                    StartPosition = FormStartPosition.Manual, BackColor = Color.FromArgb(32, 32, 36),
+                    Size = new Size((int)(340 * k), (int)(210 * k))
+                };
+                f.Location = new Point(s.Bounds.X + (s.Bounds.Width - f.Width) / 2, s.Bounds.Y + (s.Bounds.Height - f.Height) / 2);
+                f.Controls.Add(new Label
+                {
+                    Text = Number(s.DeviceName).ToString(), ForeColor = Color.White, Font = new Font("Segoe UI", 64f, FontStyle.Bold),
+                    Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter
+                });
+                f.Controls.Add(new Label
+                {
+                    Text = caption(s), ForeColor = Color.FromArgb(150, 210, 255), Font = new Font("Segoe UI", 11f),
+                    Dock = DockStyle.Bottom, Height = (int)(46 * k), TextAlign = ContentAlignment.MiddleCenter
+                });
+                var t = new System.Windows.Forms.Timer { Interval = 2500 };
+                t.Tick += delegate { t.Stop(); t.Dispose(); f.Close(); };
+                f.Click += delegate { f.Close(); };
+                f.Show();
+                t.Start();
+            }
+        }
+
         public static string Describe(string device)
         {
             if (string.IsNullOrEmpty(device)) return "default";
@@ -422,13 +454,13 @@ namespace RemoteAdmin
             return r;
         }
 
-        public static void Connect(ServerEntry s)
+        public static Process Connect(ServerEntry s)
         {
             string f;
             string args = BuildArgs(s, out f, true);
             var psi = new ProcessStartInfo(MstscPath(), args);
             psi.UseShellExecute = false;
-            Process.Start(psi);
+            return Process.Start(psi);
         }
 
         static string SafeName(string n)
@@ -686,6 +718,11 @@ namespace RemoteAdmin
             y += 8;
             cMonitor.DropDownStyle = ComboBoxStyle.DropDownList;
             AddRow(pDisp, "Open on:", cMonitor, ref y);
+            cMonitor.Width = 225;
+            var btnShow = new Button { Text = "Show", Location = new Point(350, y - 31), Size = new Size(70, 25) };
+            btnShow.Click += delegate { ShowMonitor(); };
+            new ToolTip().SetToolTip(btnShow, "Show on screen which monitor Remote Desktop will open on");
+            pDisp.Controls.Add(btnShow);
             pDisp.Controls.Add(new Label { Text = "Monitor where the Remote Desktop window opens (also in full screen).\n\"Default\" = the monitor chosen on the toolbar.", ForeColor = SystemColors.GrayText, AutoSize = true, MaximumSize = new Size(310, 0), Location = new Point(120, y - 4) });
 
             var lp = new Label { Text = "Command line:", AutoSize = true, Location = new Point(12, 440) };
@@ -694,11 +731,11 @@ namespace RemoteAdmin
             tPreview.Location = new Point(12, 458); tPreview.Size = new Size(446, 22);
             Controls.Add(tPreview);
 
-            var ok = new Button { Text = "OK", DialogResult = DialogResult.None, Location = new Point(292, 488), Size = new Size(80, 26) };
-            var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Location = new Point(378, 488), Size = new Size(80, 26) };
-            ok.Click += OnOk;
-            Controls.Add(ok); Controls.Add(cancel);
-            AcceptButton = ok; CancelButton = cancel;
+            bar = new ApplyBar(this, 488, Snapshot, Commit, delegate
+            {
+                if (OnApplied != null) OnApplied();
+                Password = null; tPass.Text = ""; chSavePass.Checked = false;
+            });
 
             tName.Text = s.Name; tHost.Text = s.Host; nPort.Value = Math.Max(1, Math.Min(65535, s.Port));
             cGroup.Text = s.Group; tUser.Text = s.User; tNotes.Text = s.Notes;
@@ -722,6 +759,31 @@ namespace RemoteAdmin
                 var nu = c as NumericUpDown; if (nu != null) nu.ValueChanged += upd;
             }
             UpdatePreview();
+            bar.Init(this);
+        }
+
+        ApplyBar bar;
+        // called by Apply after Result is filled in; the main window saves it
+        public Action OnApplied;
+        public bool EverApplied { get { return bar.EverApplied; } }
+
+        string Snapshot()
+        {
+            var r = Result.Clone();
+            Collect(r);
+            return string.Join("|", new object[] { r.Name, r.Host, r.Port, r.User, r.Group, r.Admin, r.FullScreen, r.MultiMon, r.Public,
+                r.Width, r.Height, r.Monitor, r.InheritGroup, r.Notes, tPass.Text.Length > 0 && chSavePass.Checked });
+        }
+
+        void ShowMonitor()
+        {
+            var r = Result.Clone();
+            Collect(r);
+            var e = appData.Effective(r);
+            if (e.MultiMon) { Monitors.Identify(Screen.AllScreens, s => "Session uses all monitors"); return; }
+            var target = Monitors.Find(e.Monitor);
+            if (target != null) Monitors.Identify(new[] { target }, s => "Remote Desktop opens here");
+            else Monitors.Identify(Screen.AllScreens, s => "No monitor chosen: Windows decides");
         }
 
         void AddRow(Control parent, string label, Control box, ref int y)
@@ -772,24 +834,106 @@ namespace RemoteAdmin
             tPreview.Text = r.Host.Length == 0 ? "" : Rdp.Preview(appData.Effective(r));
         }
 
-        void OnOk(object sender, EventArgs e)
+        bool Commit()
         {
-            Collect(Result);
-            if (Result.Host.Length == 0)
+            var r = Result.Clone();
+            Collect(r);
+            if (r.Host.Length == 0)
             {
                 MessageBox.Show(this, "Enter a host name or IP address.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                tHost.Focus(); return;
+                tHost.Focus(); return false;
             }
-            if (chSavePass.Checked && tPass.Text.Length > 0)
+            if (chSavePass.Checked && tPass.Text.Length > 0 && r.User.Length == 0)
             {
-                if (Result.User.Length == 0)
-                {
-                    MessageBox.Show(this, "A user name is required to save a password.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    tUser.Focus(); return;
-                }
-                Password = tPass.Text;
+                MessageBox.Show(this, "A user name is required to save a password.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                tUser.Focus(); return false;
             }
-            DialogResult = DialogResult.OK;
+            Collect(Result);
+            Password = chSavePass.Checked && tPass.Text.Length > 0 ? tPass.Text : null;
+            return true;
+        }
+    }
+
+    // ------------------------------------------- OK / Cancel / Apply + unsaved-changes check
+    class ApplyBar
+    {
+        public Button Ok, Cancel, Apply;
+        public Label State;
+        public bool EverApplied;
+        readonly Form form;
+        readonly Func<string> snap;
+        readonly Func<bool> commit;
+        readonly Action applied;
+        string saved;
+
+        // snap: text that changes whenever a setting changes; commit: validate + copy fields to the result (false = invalid)
+        public ApplyBar(Form f, int y, Func<string> snap, Func<bool> commit, Action applied)
+        {
+            form = f; this.snap = snap; this.commit = commit; this.applied = applied;
+            int w = f.ClientSize.Width;
+            State = new Label { AutoSize = false, Location = new Point(12, y + 5), Size = new Size(w - 12 - 3 * 86 - 8, 20) };
+            Ok = new Button { Text = "OK", Location = new Point(w - 3 * 86, y), Size = new Size(80, 26) };
+            Cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Location = new Point(w - 2 * 86, y), Size = new Size(80, 26) };
+            Apply = new Button { Text = "Apply", Location = new Point(w - 86, y), Size = new Size(80, 26), Enabled = false };
+            f.Controls.AddRange(new Control[] { State, Ok, Cancel, Apply });
+            f.AcceptButton = Ok; f.CancelButton = Cancel;
+
+            Ok.Click += delegate { if (commit()) { f.DialogResult = DialogResult.OK; } };
+            Apply.Click += delegate
+            {
+                if (!commit()) return;
+                applied();
+                EverApplied = true;
+                saved = snap();
+                Refresh();
+                State.Text = "✓ Changes applied and saved";
+                State.ForeColor = Color.ForestGreen;
+            };
+            f.FormClosing += OnClosing;
+        }
+
+        public bool Dirty { get { return snap() != saved; } }
+
+        // call after the dialog has filled its controls
+        public void Init(Control root)
+        {
+            saved = snap();
+            Watch(root);
+            Refresh();
+        }
+
+        void Watch(Control c)
+        {
+            foreach (Control x in c.Controls)
+            {
+                if (x == State) continue;
+                x.TextChanged += delegate { Refresh(); };
+                var cb = x as CheckBox; if (cb != null) cb.CheckedChanged += delegate { Refresh(); };
+                var nu = x as NumericUpDown; if (nu != null) nu.ValueChanged += delegate { Refresh(); };
+                var co = x as ComboBox; if (co != null) co.SelectedIndexChanged += delegate { Refresh(); };
+                Watch(x);
+            }
+        }
+
+        public void Refresh()
+        {
+            if (saved == null) return;
+            bool d = Dirty;
+            Apply.Enabled = d;
+            if (d) { State.Text = "● Unsaved changes"; State.ForeColor = Color.DarkOrange; }
+            else if (!EverApplied) State.Text = "";
+        }
+
+        void OnClosing(object sender, FormClosingEventArgs e)
+        {
+            if (form.DialogResult == DialogResult.OK || !Dirty) return;
+            var r = MessageBox.Show(form, "Save the changes you made?", form.Text, MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+            if (r == DialogResult.Yes)
+            {
+                if (commit()) form.DialogResult = DialogResult.OK;
+                else { e.Cancel = true; form.DialogResult = DialogResult.None; }
+            }
+            else if (r == DialogResult.Cancel) { e.Cancel = true; form.DialogResult = DialogResult.None; }
         }
     }
 
@@ -838,6 +982,17 @@ namespace RemoteAdmin
             y += 32;
             cMonitor.DropDownStyle = ComboBoxStyle.DropDownList;
             Row(box, "Open on:", cMonitor, ref y);
+            cMonitor.Width = 235;
+            var btnShow = new Button { Text = "Show", Location = new Point(360, y - 31), Size = new Size(70, 25) };
+            btnShow.Click += delegate
+            {
+                var t = Monitors.Find(cMonitor.SelectedIndex > 0 ? monitorDevices[cMonitor.SelectedIndex] : "");
+                if (chMulti.Checked) Monitors.Identify(Screen.AllScreens, s => "Session uses all monitors");
+                else if (t != null) Monitors.Identify(new[] { t }, s => "Remote Desktop opens here");
+                else Monitors.Identify(Screen.AllScreens, s => "Default: monitor from the toolbar");
+            };
+            new ToolTip().SetToolTip(btnShow, "Show on screen which monitor Remote Desktop will open on");
+            box.Controls.Add(btnShow);
 
             chApply.Text = "All " + serverCount + " servers of this group use these settings";
             chApply.AutoSize = true; chApply.Location = new Point(14, 352);
@@ -845,17 +1000,28 @@ namespace RemoteAdmin
             Controls.Add(chApply);
             Controls.Add(new Label { Text = inheriting + " of " + serverCount + " servers use group settings now. Unchecked = servers keep their own\nsettings; a single server can still opt in/out in its Properties.", ForeColor = SystemColors.GrayText, AutoSize = true, Location = new Point(31, 374) });
 
-            var ok = new Button { Text = "OK", Location = new Point(292, 432), Size = new Size(80, 26) };
-            var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Location = new Point(378, 432), Size = new Size(80, 26) };
-            ok.Click += OnOk;
-            Controls.Add(ok); Controls.Add(cancel);
-            AcceptButton = ok; CancelButton = cancel;
+            bar = new ApplyBar(this, 432, Snapshot, Commit, delegate
+            {
+                if (OnApplied != null) OnApplied();
+                Password = null; tPass.Text = "";
+            });
 
             tUser.Text = g.User; chAdmin.Checked = g.Admin; chFull.Checked = g.FullScreen; chMulti.Checked = g.MultiMon; chPublic.Checked = g.Public;
             nW.Value = Math.Min(8192, Math.Max(0, g.Width)); nH.Value = Math.Min(8192, Math.Max(0, g.Height));
             monitorDevices = Monitors.FillCombo(cMonitor, g.Monitor, "Default (toolbar)");
             chMulti.CheckedChanged += delegate { cMonitor.Enabled = !chMulti.Checked; };
             cMonitor.Enabled = !chMulti.Checked;
+            bar.Init(this);
+        }
+
+        ApplyBar bar;
+        public Action OnApplied;
+        public bool EverApplied { get { return bar.EverApplied; } }
+
+        string Snapshot()
+        {
+            return string.Join("|", new object[] { tUser.Text.Trim(), chAdmin.Checked, chFull.Checked, chMulti.Checked, chPublic.Checked,
+                nW.Value, nH.Value, cMonitor.SelectedIndex, chApply.Checked, tPass.Text.Length > 0 });
         }
 
         void Row(Control p, string label, Control c, ref int y)
@@ -870,12 +1036,12 @@ namespace RemoteAdmin
             c.AutoSize = true; c.Location = new Point(14, y); p.Controls.Add(c); y += 26;
         }
 
-        void OnOk(object sender, EventArgs e)
+        bool Commit()
         {
             if (tPass.Text.Length > 0 && tUser.Text.Trim().Length == 0)
             {
                 MessageBox.Show(this, "Enter a user name to save a password for the group.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                tUser.Focus(); return;
+                tUser.Focus(); return false;
             }
             Result.User = tUser.Text.Trim();
             Result.Admin = chAdmin.Checked; Result.FullScreen = chFull.Checked; Result.MultiMon = chMulti.Checked; Result.Public = chPublic.Checked;
@@ -883,7 +1049,7 @@ namespace RemoteAdmin
             Result.Monitor = cMonitor.SelectedIndex > 0 ? monitorDevices[cMonitor.SelectedIndex] : "";
             Password = tPass.Text.Length > 0 ? tPass.Text : null;
             ApplyToAll = chApply.Checked;
-            DialogResult = DialogResult.OK;
+            return true;
         }
     }
 
@@ -897,7 +1063,7 @@ namespace RemoteAdmin
         SplitContainer split = new SplitContainer();
         SplitContainer rightSplit = new SplitContainer();
         StatusStrip status = new StatusStrip();
-        ToolStripStatusLabel stCount = new ToolStripStatusLabel(), stFile = new ToolStripStatusLabel(), stMsg = new ToolStripStatusLabel();
+        ToolStripStatusLabel stCount = new ToolStripStatusLabel(), stFile = new ToolStripStatusLabel(), stMsg = new ToolStripStatusLabel(), stVerify = new ToolStripStatusLabel();
         ToolStripTextBox quickBox = new ToolStripTextBox();
         ToolStripButton quickAdmin;
         ToolStripTextBox filterBox = new ToolStripTextBox();
@@ -1305,7 +1471,8 @@ namespace RemoteAdmin
         {
             stMsg.Spring = true; stMsg.TextAlign = ContentAlignment.MiddleLeft;
             stFile.ForeColor = SystemColors.GrayText;
-            status.Items.AddRange(new ToolStripItem[] { stCount, new ToolStripSeparator(), stMsg, stFile });
+            status.Items.AddRange(new ToolStripItem[] { stCount, new ToolStripSeparator(), stMsg, stVerify, stFile });
+            stVerify.Font = new Font(status.Font, FontStyle.Bold);
             Controls.Add(status);
             stFile.Text = "Data: " + Path.GetFileName(Storage.FilePath);
             stFile.ToolTipText = Storage.FilePath;
@@ -1485,13 +1652,27 @@ namespace RemoteAdmin
             if (q.Length > 0) { string h; int p; if (Rdp.ParseAddress(q, out h, out p)) { s.Host = h; s.Port = p; } }
             using (var d = new ServerDialog(s, AllGroups(), data, true))
             {
-                if (d.ShowDialog(this) != DialogResult.OK) return;
-                data.Servers.Add(d.Result);
-                StorePassword(d);
-                Save();
-                RefreshTree(CurrentGroup());
-                SelectServer(d.Result);
+                d.OnApplied = delegate { CommitServer(d, null); };
+                if (d.ShowDialog(this) == DialogResult.OK) CommitServer(d, null);
             }
+        }
+
+        // saves the dialog's server (new or edited); used by both OK and Apply
+        void CommitServer(ServerDialog d, ServerEntry original)
+        {
+            int idx = original == null ? -1 : data.Servers.IndexOf(original);
+            if (idx >= 0)
+            {
+                d.Result.LastConnected = original.LastConnected;
+                data.Servers[idx] = d.Result;
+            }
+            else if (!data.Servers.Contains(d.Result)) data.Servers.Add(d.Result);
+            probe.Remove(d.Result.Id);
+            StorePassword(d);
+            Save();
+            RefreshTree(CurrentGroup());
+            SelectServer(d.Result);
+            stMsg.Text = "Saved: " + d.Result.DisplayName;
         }
 
         void StorePassword(ServerDialog d)
@@ -1522,15 +1703,8 @@ namespace RemoteAdmin
             var s = sel[0];
             using (var d = new ServerDialog(s, AllGroups(), data, false))
             {
-                if (d.ShowDialog(this) != DialogResult.OK) return;
-                int idx = data.Servers.IndexOf(s);
-                d.Result.LastConnected = s.LastConnected;
-                data.Servers[idx] = d.Result;
-                probe.Remove(s.Id);
-                StorePassword(d);
-                Save();
-                RefreshTree(CurrentGroup());
-                SelectServer(d.Result);
+                d.OnApplied = delegate { CommitServer(d, s); };
+                if (d.ShowDialog(this) == DialogResult.OK) CommitServer(d, s);
             }
         }
 
@@ -1639,23 +1813,29 @@ namespace RemoteAdmin
             var members = data.Servers.Where(s => string.Equals(s.Group, name, StringComparison.OrdinalIgnoreCase)).ToList();
             using (var d = new GroupDialog(current, members.Count, members.Count(s => s.InheritGroup)))
             {
-                if (d.ShowDialog(this) != DialogResult.OK) return;
-                data.GroupOptions.RemoveAll(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase));
-                data.GroupOptions.Add(d.Result);
-                foreach (var s in members) s.InheritGroup = d.ApplyToAll;
-                int saved = 0;
-                if (d.Password != null)
-                {
-                    foreach (var s in members)
-                    {
-                        try { Creds.Save(s.Host, d.Result.User, d.Password); saved++; }
-                        catch (Exception ex) { MessageBox.Show(this, "Could not save password for " + s.Host + ": " + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning); break; }
-                    }
-                }
-                Save();
-                RefreshList();
-                stMsg.Text = "Group \"" + name + "\" saved" + (d.ApplyToAll ? ", used by " + members.Count + " server(s)" : "") + (saved > 0 ? ", password stored for " + saved + " server(s)" : "") + ".";
+                d.OnApplied = delegate { CommitGroup(d, name, members); };
+                if (d.ShowDialog(this) == DialogResult.OK) CommitGroup(d, name, members);
             }
+        }
+
+        // saves group settings; used by both OK and Apply
+        void CommitGroup(GroupDialog d, string name, List<ServerEntry> members)
+        {
+            data.GroupOptions.RemoveAll(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase));
+            data.GroupOptions.Add(d.Result);
+            foreach (var s in members) s.InheritGroup = d.ApplyToAll;
+            int saved = 0;
+            if (d.Password != null)
+            {
+                foreach (var s in members)
+                {
+                    try { Creds.Save(s.Host, d.Result.User, d.Password); saved++; }
+                    catch (Exception ex) { MessageBox.Show(this, "Could not save password for " + s.Host + ": " + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning); break; }
+                }
+            }
+            Save();
+            RefreshList();
+            stMsg.Text = "Group \"" + name + "\" saved" + (d.ApplyToAll ? ", used by " + members.Count + " server(s)" : "") + (saved > 0 ? ", password stored for " + saved + " server(s)" : "") + ".";
         }
 
         // fills a menu with "Default" + one item per monitor; click -> action(device)
@@ -1676,6 +1856,101 @@ namespace RemoteAdmin
                 it.Checked = string.Equals(current, dev, StringComparison.OrdinalIgnoreCase);
                 items.Add(it);
             }
+            items.Add(new ToolStripSeparator());
+            items.Add(new ToolStripMenuItem("Identify monitors (show numbers)", null, delegate { Monitors.Identify(Screen.AllScreens, s => Monitors.Label(s)); }));
+        }
+
+        // ---------------- checking which monitor the Remote Desktop window really opened on
+        delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+        [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hWnd, StringBuilder name, int max);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
+        [DllImport("user32.dll")] static extern bool IsWindow(IntPtr hWnd);
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT r);
+        [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int w, int h, uint flags);
+        [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+
+        // the Remote Desktop session window of this mstsc process (class TscShellContainerClass), visible
+        static IntPtr FindRdpWindow(int pid)
+        {
+            IntPtr found = IntPtr.Zero;
+            EnumWindows((h, l) =>
+            {
+                uint p;
+                GetWindowThreadProcessId(h, out p);
+                if (p != pid || !IsWindowVisible(h)) return true;
+                var sb = new StringBuilder(64);
+                GetClassName(h, sb, sb.Capacity);
+                if (sb.ToString() == "TscShellContainerClass") { found = h; return false; }
+                return true;
+            }, IntPtr.Zero);
+            return found;
+        }
+
+        void VerifyMonitor(Process proc, ServerEntry s)
+        {
+            if (proc == null) return;
+            string expected = !s.MultiMon && Monitors.Find(s.Monitor) != null ? s.Monitor : null;
+            string name = s.DisplayName;
+            SetVerify("Checking monitor for " + name + "...", SystemColors.GrayText);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                IntPtr h = IntPtr.Zero;
+                var sw = Stopwatch.StartNew();
+                // wait up to 3 minutes: the window appears only after the user logs in
+                while (sw.Elapsed.TotalSeconds < 180)
+                {
+                    try { if (proc.HasExited) { UI(() => SetVerify("", SystemColors.ControlText)); return; } } catch { return; }
+                    h = FindRdpWindow(proc.Id);
+                    if (h != IntPtr.Zero) break;
+                    Thread.Sleep(400);
+                }
+                if (h == IntPtr.Zero) { UI(() => SetVerify("Could not find the window of " + name + " to check the monitor", Color.DarkOrange)); return; }
+                Thread.Sleep(1500); // let it finish going full screen
+                if (!IsWindow(h)) return;
+                var screen = Screen.FromHandle(h);
+                UI(() => ReportMonitor(h, name, screen, expected));
+            });
+        }
+
+        void UI(Action a)
+        {
+            try { if (!IsDisposed) BeginInvoke(a); } catch (InvalidOperationException) { }
+        }
+
+        void SetVerify(string text, Color c)
+        {
+            stVerify.Text = text;
+            stVerify.ForeColor = c;
+        }
+
+        void ReportMonitor(IntPtr h, string name, Screen actual, string expected)
+        {
+            string act = "Monitor " + Monitors.Number(actual.DeviceName);
+            if (expected == null) { SetVerify(name + " opened on " + act, SystemColors.ControlText); return; }
+            if (string.Equals(actual.DeviceName, expected, StringComparison.OrdinalIgnoreCase))
+            {
+                SetVerify("✓ " + name + " opened on " + act + " as set", Color.ForestGreen);
+                return;
+            }
+            string exp = "Monitor " + Monitors.Number(expected);
+            SetVerify("✗ " + name + " opened on " + act + ", expected " + exp, Color.Firebrick);
+            var r = MessageBox.Show(this, name + " opened on " + act + ", but it is set to open on " + exp + ".\n\nMove the Remote Desktop window to " + exp + " now?",
+                "Wrong monitor", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+            if (r != DialogResult.Yes || !IsWindow(h)) return;
+            var target = Monitors.Find(expected);
+            RECT rc;
+            if (target == null || !GetWindowRect(h, out rc)) return;
+            // keep the window's position relative to its monitor; full-screen windows fill the target monitor
+            var src = actual.Bounds; var dst = target.Bounds;
+            int w = rc.Right - rc.Left, hh = rc.Bottom - rc.Top;
+            bool full = w >= src.Width && hh >= src.Height;
+            if (full) { w = dst.Width; hh = dst.Height; }
+            int x = full ? dst.X : dst.X + Math.Max(0, Math.Min(rc.Left - src.X, dst.Width - w));
+            int y = full ? dst.Y : dst.Y + Math.Max(0, Math.Min(rc.Top - src.Y, dst.Height - hh));
+            SetWindowPos(h, IntPtr.Zero, x, y, Math.Min(w, dst.Width), Math.Min(hh, dst.Height), 0x0004 /*NOZORDER*/);
+            SetVerify("✓ " + name + " moved to " + exp, Color.ForestGreen);
         }
 
         void SetDefaultMonitor(string dev)
@@ -1698,8 +1973,9 @@ namespace RemoteAdmin
         {
             try
             {
-                Rdp.Connect(s);
+                var proc = Rdp.Connect(s);
                 stMsg.Text = "Started: " + Rdp.Preview(s);
+                VerifyMonitor(proc, s);
                 return true;
             }
             catch (Exception ex)
