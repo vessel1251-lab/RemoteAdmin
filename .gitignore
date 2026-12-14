@@ -1,0 +1,5 @@
+# personal server list and temp files - never commit
+RemoteAdmin.xml
+RemoteAdmin.xml.tmp
+*.rdg
+.ra_write_test
