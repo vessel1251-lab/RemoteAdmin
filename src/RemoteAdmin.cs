@@ -42,11 +42,13 @@ namespace RemoteAdmin
         public bool Public;
         public string Notes;
         public DateTime LastConnected;
+        public string Monitor;      // monitor device name ("" = default)
+        public bool InheritGroup;   // take connection settings from the group
 
         public ServerEntry()
         {
             Id = Guid.NewGuid().ToString("N");
-            Name = ""; Host = ""; User = ""; Group = ""; Notes = "";
+            Name = ""; Host = ""; User = ""; Group = ""; Notes = ""; Monitor = "";
             Port = 3389; Admin = true; FullScreen = false; Width = 0; Height = 0;
         }
 
@@ -67,14 +69,99 @@ namespace RemoteAdmin
         }
     }
 
+    // connection settings shared by all servers of a group
+    public class GroupSettings
+    {
+        public string Name = "";
+        public string User = "";
+        public bool Admin = true;
+        public bool FullScreen;
+        public bool MultiMon;
+        public bool Public;
+        public int Width;
+        public int Height;
+        public string Monitor = "";
+    }
+
     public class AppData
     {
         public List<string> Groups = new List<string>();
+        public List<GroupSettings> GroupOptions = new List<GroupSettings>();
         public List<ServerEntry> Servers = new List<ServerEntry>();
+        public string DefaultMonitor = "";
         public bool QuickAdmin = true;
         public int WinX = -1, WinY = -1, WinW = 1120, WinH = 640;
         public bool WinMax;
         public int Splitter = 220;
+
+        public GroupSettings FindGroup(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return null;
+            return GroupOptions.FirstOrDefault(g => string.Equals(g.Name, name, StringComparison.OrdinalIgnoreCase));
+        }
+
+        // settings actually used to connect: server -> group (if inherited) -> default monitor
+        public ServerEntry Effective(ServerEntry s)
+        {
+            var c = s.Clone();
+            var g = s.InheritGroup ? FindGroup(s.Group) : null;
+            if (g != null)
+            {
+                if (!string.IsNullOrEmpty(g.User)) c.User = g.User;
+                c.Admin = g.Admin; c.FullScreen = g.FullScreen; c.MultiMon = g.MultiMon; c.Public = g.Public;
+                c.Width = g.Width; c.Height = g.Height; c.Monitor = g.Monitor ?? "";
+            }
+            if (string.IsNullOrEmpty(c.Monitor)) c.Monitor = DefaultMonitor ?? "";
+            return c;
+        }
+    }
+
+    // ------------------------------------------------------------- monitors
+    public static class Monitors
+    {
+        // screens left-to-right, numbered from 1 as shown to the user
+        public static Screen[] Sorted()
+        {
+            return Screen.AllScreens.OrderBy(s => s.Bounds.X).ThenBy(s => s.Bounds.Y).ToArray();
+        }
+
+        public static Screen Find(string device)
+        {
+            if (string.IsNullOrEmpty(device)) return null;
+            return Screen.AllScreens.FirstOrDefault(s => string.Equals(s.DeviceName, device, StringComparison.OrdinalIgnoreCase));
+        }
+
+        public static int Number(string device)
+        {
+            var all = Sorted();
+            for (int i = 0; i < all.Length; i++) if (string.Equals(all[i].DeviceName, device, StringComparison.OrdinalIgnoreCase)) return i + 1;
+            return 0;
+        }
+
+        public static string Label(Screen s)
+        {
+            return "Monitor " + Number(s.DeviceName) + "  (" + s.Bounds.Width + "x" + s.Bounds.Height + (s.Primary ? ", main" : "") + ")";
+        }
+
+        public static string Describe(string device)
+        {
+            if (string.IsNullOrEmpty(device)) return "default";
+            var s = Find(device);
+            return s == null ? "default (" + device + " not connected)" : Label(s);
+        }
+
+        // fills a combo: item 0 = default, then each screen; Tag-less, uses index -> device list
+        public static List<string> FillCombo(ComboBox c, string selected, string defaultText)
+        {
+            var devices = new List<string> { "" };
+            c.Items.Clear();
+            c.Items.Add(defaultText);
+            foreach (var s in Sorted()) { c.Items.Add(Label(s)); devices.Add(s.DeviceName); }
+            if (!string.IsNullOrEmpty(selected) && Find(selected) == null) { c.Items.Add(selected + " (not connected)"); devices.Add(selected); }
+            int idx = devices.FindIndex(d => string.Equals(d, selected ?? "", StringComparison.OrdinalIgnoreCase));
+            c.SelectedIndex = idx < 0 ? 0 : idx;
+            return devices;
+        }
     }
 
     static class Storage
@@ -278,9 +365,11 @@ namespace RemoteAdmin
         {
             rdpFile = null;
             var a = new List<string>();
-            if (!string.IsNullOrEmpty(s.User))
+            // the target monitor is ignored with /multimon (that already spans all screens)
+            Screen screen = s.MultiMon ? null : Monitors.Find(s.Monitor);
+            if (!string.IsNullOrEmpty(s.User) || screen != null)
             {
-                // username can only be pre-filled through an .rdp file
+                // username and window position can only be set through an .rdp file
                 string dir = Path.Combine(Path.GetTempPath(), "RemoteAdmin");
                 rdpFile = Path.Combine(dir, SafeName(s.DisplayName) + ".rdp");
                 if (writeFile)
@@ -288,8 +377,9 @@ namespace RemoteAdmin
                     Directory.CreateDirectory(dir);
                     var sb = new StringBuilder();
                     sb.AppendLine("full address:s:" + s.Address);
-                    sb.AppendLine("username:s:" + s.User);
+                    if (!string.IsNullOrEmpty(s.User)) sb.AppendLine("username:s:" + s.User);
                     sb.AppendLine("screen mode id:i:" + (s.FullScreen ? 2 : 1));
+                    if (screen != null) sb.AppendLine("winposstr:s:" + WindowPos(screen.WorkingArea, s));
                     if (s.Width > 0 && s.Height > 0)
                     {
                         sb.AppendLine("desktopwidth:i:" + s.Width);
@@ -314,10 +404,22 @@ namespace RemoteAdmin
             return string.Join(" ", a.ToArray());
         }
 
+        // "0,showCmd,left,top,right,bottom": mstsc opens (and goes full screen) on the monitor holding this rectangle
+        static string WindowPos(Rectangle area, ServerEntry s)
+        {
+            int w = s.Width > 0 && s.Height > 0 && !s.FullScreen ? s.Width + 16 : area.Width * 4 / 5;
+            int h = s.Width > 0 && s.Height > 0 && !s.FullScreen ? s.Height + 39 : area.Height * 4 / 5;
+            w = Math.Min(w, area.Width); h = Math.Min(h, area.Height);
+            int l = area.X + (area.Width - w) / 2, t = area.Y + (area.Height - h) / 2;
+            return "0,1," + l + "," + t + "," + (l + w) + "," + (t + h);
+        }
+
         public static string Preview(ServerEntry s)
         {
             string f;
-            return "mstsc " + BuildArgs(s, out f, false);
+            string r = "mstsc " + BuildArgs(s, out f, false);
+            if (!s.MultiMon && Monitors.Find(s.Monitor) != null) r += "   [on " + Monitors.Describe(s.Monitor) + "]";
+            return r;
         }
 
         public static void Connect(ServerEntry s)
@@ -513,12 +615,18 @@ namespace RemoteAdmin
         NumericUpDown nPort = new NumericUpDown(), nW = new NumericUpDown(), nH = new NumericUpDown();
         ComboBox cGroup = new ComboBox();
         CheckBox chAdmin = new CheckBox(), chFull = new CheckBox(), chMulti = new CheckBox(), chPublic = new CheckBox(), chSavePass = new CheckBox();
+        CheckBox chInherit = new CheckBox();
+        ComboBox cMonitor = new ComboBox();
+        List<string> monitorDevices;
+        Label groupHint = new Label();
+        AppData appData;
         TextBox tPreview = new TextBox();
         public ServerEntry Result;
         public string Password;
 
-        public ServerDialog(ServerEntry s, IEnumerable<string> groups, bool isNew)
+        public ServerDialog(ServerEntry s, IEnumerable<string> groups, AppData appData, bool isNew)
         {
+            this.appData = appData;
             Text = isNew ? "Add Server" : "Server Properties - " + s.DisplayName;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = MinimizeBox = false;
@@ -544,6 +652,12 @@ namespace RemoteAdmin
             cGroup.DropDownStyle = ComboBoxStyle.DropDown;
             foreach (var g in groups) cGroup.Items.Add(g);
             AddRow(pGen, "Group:", cGroup, ref y);
+            chInherit.Text = "Use the group's settings (/admin, display, monitor, user)";
+            chInherit.AutoSize = true; chInherit.Location = new Point(120, y - 4);
+            pGen.Controls.Add(chInherit); y += 22;
+            groupHint.AutoSize = true; groupHint.ForeColor = SystemColors.GrayText; groupHint.Location = new Point(137, y - 4);
+            groupHint.MaximumSize = new Size(300, 0);
+            pGen.Controls.Add(groupHint); y += 30;
             AddRow(pGen, "User name:", tUser, ref y);
             var hint = new Label { Text = "e.g. DOMAIN\\Administrator or .\\admin (leave empty to be asked)", ForeColor = SystemColors.GrayText, AutoSize = true, Location = new Point(120, y - 6) };
             pGen.Controls.Add(hint); y += 16;
@@ -569,6 +683,10 @@ namespace RemoteAdmin
             nW.Maximum = 8192; nH.Maximum = 8192; nW.Width = 90; nH.Width = 90;
             AddRow(pDisp, "Width (0 = auto):", nW, ref y);
             AddRow(pDisp, "Height (0 = auto):", nH, ref y);
+            y += 8;
+            cMonitor.DropDownStyle = ComboBoxStyle.DropDownList;
+            AddRow(pDisp, "Open on:", cMonitor, ref y);
+            pDisp.Controls.Add(new Label { Text = "Monitor where the Remote Desktop window opens (also in full screen).\n\"Default\" = the monitor chosen on the toolbar.", ForeColor = SystemColors.GrayText, AutoSize = true, MaximumSize = new Size(310, 0), Location = new Point(120, y - 4) });
 
             var lp = new Label { Text = "Command line:", AutoSize = true, Location = new Point(12, 440) };
             Controls.Add(lp);
@@ -586,11 +704,18 @@ namespace RemoteAdmin
             cGroup.Text = s.Group; tUser.Text = s.User; tNotes.Text = s.Notes;
             chAdmin.Checked = s.Admin; chFull.Checked = s.FullScreen; chMulti.Checked = s.MultiMon; chPublic.Checked = s.Public;
             nW.Value = Math.Min(8192, Math.Max(0, s.Width)); nH.Value = Math.Min(8192, Math.Max(0, s.Height));
+            monitorDevices = Monitors.FillCombo(cMonitor, s.Monitor, "Default");
+            chInherit.Checked = s.InheritGroup;
+            chInherit.CheckedChanged += delegate { UpdateInherit(); };
+            cGroup.TextChanged += delegate { UpdateInherit(); };
+            UpdateInherit();
             if (!isNew && s.Host.Length > 0 && Creds.Exists(s.Host)) tPass.Text = "";
             tPass.TextChanged += delegate { if (tPass.Text.Length > 0) chSavePass.Checked = true; };
 
             EventHandler upd = delegate { UpdatePreview(); };
-            foreach (Control c in new Control[] { tHost, tUser, nPort, nW, nH, chAdmin, chFull, chMulti, chPublic })
+            cMonitor.SelectedIndexChanged += upd;
+            chInherit.CheckedChanged += upd;
+            foreach (Control c in new Control[] { tHost, tUser, nPort, nW, nH, chAdmin, chFull, chMulti, chPublic, cGroup })
             {
                 c.TextChanged += upd;
                 var cb = c as CheckBox; if (cb != null) cb.CheckedChanged += upd;
@@ -624,13 +749,27 @@ namespace RemoteAdmin
             r.Notes = tNotes.Text;
             r.Admin = chAdmin.Checked; r.FullScreen = chFull.Checked; r.MultiMon = chMulti.Checked; r.Public = chPublic.Checked;
             r.Width = (int)nW.Value; r.Height = (int)nH.Value;
+            r.Monitor = cMonitor.SelectedIndex > 0 ? monitorDevices[cMonitor.SelectedIndex] : "";
+            r.InheritGroup = chInherit.Checked && r.Group.Length > 0;
+        }
+
+        void UpdateInherit()
+        {
+            var g = appData.FindGroup(cGroup.Text.Trim());
+            chInherit.Enabled = cGroup.Text.Trim().Length > 0;
+            bool on = chInherit.Checked && chInherit.Enabled;
+            foreach (Control c in new Control[] { chAdmin, chFull, chMulti, chPublic, nW, nH, cMonitor }) c.Enabled = !on;
+            if (!chInherit.Enabled) groupHint.Text = "";
+            else if (g == null) groupHint.Text = "This group has no settings yet (right-click the group > Group Settings).";
+            else groupHint.Text = "Group: " + (g.Admin ? "/admin" : "normal") + (g.FullScreen ? ", full screen" : "")
+                + (g.MultiMon ? ", all monitors" : ", " + Monitors.Describe(g.Monitor)) + (g.User.Length > 0 ? ", user " + g.User : "");
         }
 
         void UpdatePreview()
         {
             var r = Result.Clone();
             Collect(r);
-            tPreview.Text = r.Host.Length == 0 ? "" : Rdp.Preview(r);
+            tPreview.Text = r.Host.Length == 0 ? "" : Rdp.Preview(appData.Effective(r));
         }
 
         void OnOk(object sender, EventArgs e)
@@ -654,6 +793,100 @@ namespace RemoteAdmin
         }
     }
 
+    // -------------------------------------------------------- group dialog
+    class GroupDialog : Form
+    {
+        TextBox tUser = new TextBox(), tPass = new TextBox();
+        CheckBox chAdmin = new CheckBox(), chFull = new CheckBox(), chMulti = new CheckBox(), chPublic = new CheckBox(), chApply = new CheckBox();
+        NumericUpDown nW = new NumericUpDown(), nH = new NumericUpDown();
+        ComboBox cMonitor = new ComboBox();
+        List<string> monitorDevices;
+        public GroupSettings Result;
+        public string Password;
+        public bool ApplyToAll;
+
+        public GroupDialog(GroupSettings g, int serverCount, int inheriting)
+        {
+            Text = "Group Settings - " + g.Name;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = MinimizeBox = false; ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterParent;
+            AutoScaleDimensions = new SizeF(96F, 96F); AutoScaleMode = AutoScaleMode.Dpi;
+            Font = new Font("Segoe UI", 9f);
+            ClientSize = new Size(470, 470);
+            Result = new GroupSettings { Name = g.Name };
+
+            var box = new GroupBox { Text = "Connection settings for servers in \"" + g.Name + "\"", Location = new Point(10, 10), Size = new Size(450, 330) };
+            Controls.Add(box);
+            int y = 26;
+            Row(box, "User name:", tUser, ref y);
+            box.Controls.Add(new Label { Text = "Empty = each server keeps its own user name", ForeColor = SystemColors.GrayText, AutoSize = true, Location = new Point(120, y - 6) });
+            y += 16;
+            tPass.UseSystemPasswordChar = true;
+            Row(box, "Password:", tPass, ref y);
+            box.Controls.Add(new Label { Text = "Optional: saved in Credential Manager for each server", ForeColor = SystemColors.GrayText, AutoSize = true, Location = new Point(120, y - 6) });
+            y += 22;
+            chAdmin.Text = "Admin / console session  (mstsc /admin)"; chAdmin.Font = new Font(Font, FontStyle.Bold);
+            Check(box, chAdmin, ref y);
+            chFull.Text = "Full screen  (/f)"; Check(box, chFull, ref y);
+            chMulti.Text = "Use all monitors  (/multimon)"; Check(box, chMulti, ref y);
+            chPublic.Text = "Public mode  (/public)"; Check(box, chPublic, ref y);
+            nW.Maximum = 8192; nH.Maximum = 8192; nW.Width = 80; nH.Width = 80;
+            box.Controls.Add(new Label { Text = "Size (0 = auto):", AutoSize = true, Location = new Point(14, y + 3) });
+            nW.Location = new Point(120, y); nH.Location = new Point(220, y);
+            box.Controls.Add(nW); box.Controls.Add(new Label { Text = "x", AutoSize = true, Location = new Point(205, y + 3) }); box.Controls.Add(nH);
+            y += 32;
+            cMonitor.DropDownStyle = ComboBoxStyle.DropDownList;
+            Row(box, "Open on:", cMonitor, ref y);
+
+            chApply.Text = "All " + serverCount + " servers of this group use these settings";
+            chApply.AutoSize = true; chApply.Location = new Point(14, 352);
+            chApply.Checked = serverCount == 0 || inheriting > 0;
+            Controls.Add(chApply);
+            Controls.Add(new Label { Text = inheriting + " of " + serverCount + " servers use group settings now. Unchecked = servers keep their own\nsettings; a single server can still opt in/out in its Properties.", ForeColor = SystemColors.GrayText, AutoSize = true, Location = new Point(31, 374) });
+
+            var ok = new Button { Text = "OK", Location = new Point(292, 432), Size = new Size(80, 26) };
+            var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel, Location = new Point(378, 432), Size = new Size(80, 26) };
+            ok.Click += OnOk;
+            Controls.Add(ok); Controls.Add(cancel);
+            AcceptButton = ok; CancelButton = cancel;
+
+            tUser.Text = g.User; chAdmin.Checked = g.Admin; chFull.Checked = g.FullScreen; chMulti.Checked = g.MultiMon; chPublic.Checked = g.Public;
+            nW.Value = Math.Min(8192, Math.Max(0, g.Width)); nH.Value = Math.Min(8192, Math.Max(0, g.Height));
+            monitorDevices = Monitors.FillCombo(cMonitor, g.Monitor, "Default (toolbar)");
+            chMulti.CheckedChanged += delegate { cMonitor.Enabled = !chMulti.Checked; };
+            cMonitor.Enabled = !chMulti.Checked;
+        }
+
+        void Row(Control p, string label, Control c, ref int y)
+        {
+            p.Controls.Add(new Label { Text = label, AutoSize = true, Location = new Point(14, y + 3) });
+            c.Location = new Point(120, y); c.Width = 310;
+            p.Controls.Add(c); y += 30;
+        }
+
+        void Check(Control p, CheckBox c, ref int y)
+        {
+            c.AutoSize = true; c.Location = new Point(14, y); p.Controls.Add(c); y += 26;
+        }
+
+        void OnOk(object sender, EventArgs e)
+        {
+            if (tPass.Text.Length > 0 && tUser.Text.Trim().Length == 0)
+            {
+                MessageBox.Show(this, "Enter a user name to save a password for the group.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                tUser.Focus(); return;
+            }
+            Result.User = tUser.Text.Trim();
+            Result.Admin = chAdmin.Checked; Result.FullScreen = chFull.Checked; Result.MultiMon = chMulti.Checked; Result.Public = chPublic.Checked;
+            Result.Width = (int)nW.Value; Result.Height = (int)nH.Value;
+            Result.Monitor = cMonitor.SelectedIndex > 0 ? monitorDevices[cMonitor.SelectedIndex] : "";
+            Password = tPass.Text.Length > 0 ? tPass.Text : null;
+            ApplyToAll = chApply.Checked;
+            DialogResult = DialogResult.OK;
+        }
+    }
+
     // ---------------------------------------------------------- main form
     class MainForm : Form
     {
@@ -668,6 +901,7 @@ namespace RemoteAdmin
         ToolStripTextBox quickBox = new ToolStripTextBox();
         ToolStripButton quickAdmin;
         ToolStripTextBox filterBox = new ToolStripTextBox();
+        ToolStripDropDownButton monitorButton = new ToolStripDropDownButton();
         ImageList treeImages = new ImageList(), listImages = new ImageList();
         Dictionary<string, int> probe = new Dictionary<string, int>(); // id -> ms, -1 down, -2 checking
         const string ALL = "\u0001all";
@@ -755,6 +989,11 @@ namespace RemoteAdmin
             sess.DropDownItems.Add(new ToolStripMenuItem("&Connect", Icons.Connect(), delegate { ConnectSelected(null); }) { ShortcutKeyDisplayString = "Enter" });
             sess.DropDownItems.Add(new ToolStripMenuItem("Connect as &Admin  (mstsc /admin)", Icons.Shield(), delegate { ConnectSelected(true); }) { ShortcutKeyDisplayString = "Ctrl+Enter" });
             sess.DropDownItems.Add(new ToolStripMenuItem("Connect &normal session", null, delegate { ConnectSelected(false); }) { ShortcutKeyDisplayString = "Shift+Enter" });
+            var sessOnMon = new ToolStripMenuItem("Connect on &monitor");
+            sessOnMon.DropDownItems.Add("(loading)");
+            sessOnMon.DropDownOpening += delegate { FillMonitorMenu(sessOnMon.DropDownItems, null, false, dev => ConnectSelected(null, dev)); };
+            sess.DropDownItems.Add(sessOnMon);
+            sess.DropDownItems.Add(new ToolStripMenuItem("&Group Settings...", Icons.Edit(), delegate { EditGroup(); }));
             sess.DropDownItems.Add(new ToolStripSeparator());
             sess.DropDownItems.Add(new ToolStripMenuItem("&Test RDP port", Icons.Refresh(), delegate { ProbeSelected(); }) { ShortcutKeys = Keys.F5 });
             sess.DropDownItems.Add(new ToolStripMenuItem("Test &all", null, delegate { ProbeAll(); }) { ShortcutKeys = Keys.Control | Keys.F5 });
@@ -784,6 +1023,11 @@ namespace RemoteAdmin
             ts.Items.Add(new ToolStripButton("Connect", Icons.Connect(), delegate { ConnectSelected(null); }) { ToolTipText = "Connect with the server's settings (Enter)" });
             ts.Items.Add(new ToolStripButton("/admin", Icons.Shield(), delegate { ConnectSelected(true); }) { ToolTipText = "Connect with mstsc /admin (Ctrl+Enter)" });
             ts.Items.Add(new ToolStripButton("", Icons.Refresh(), delegate { ProbeAll(); }) { ToolTipText = "Test RDP port on all servers (Ctrl+F5)" });
+            monitorButton.Image = Icons.Monitor(Color.FromArgb(60, 170, 80));
+            monitorButton.DropDownOpening += delegate { FillMonitorMenu(monitorButton.DropDownItems, data.DefaultMonitor, true, SetDefaultMonitor); };
+            monitorButton.DropDownItems.Add("(loading)");
+            UpdateMonitorButton();
+            ts.Items.Add(monitorButton);
             ts.Items.Add(new ToolStripSeparator());
             ts.Items.Add(new ToolStripLabel("Quick connect:"));
             quickBox.Width = 170; quickBox.ToolTipText = "host, host:port or IP - press Enter";
@@ -829,6 +1073,11 @@ namespace RemoteAdmin
             tree.DragDrop += OnTreeDrop;
             tree.NodeMouseClick += (s, e) => { if (e.Button == MouseButtons.Right) tree.SelectedNode = e.Node; };
             var treeMenu = new ContextMenuStrip();
+            var miGroup = new ToolStripMenuItem("Group Settings...", Icons.Edit(), delegate { EditGroup(); });
+            miGroup.Font = new Font(treeMenu.Font, FontStyle.Bold);
+            treeMenu.Items.Add(miGroup);
+            treeMenu.Items.Add(new ToolStripSeparator());
+            treeMenu.Opening += delegate { var n = tree.SelectedNode; miGroup.Enabled = n != null && IsUserGroup(n); };
             treeMenu.Items.Add("Add server...", Icons.Plus(), delegate { AddServer(); });
             treeMenu.Items.Add("Add group...", Icons.FolderPlus(), delegate { AddGroup(); });
             treeMenu.Items.Add("Rename group", null, delegate { var n = tree.SelectedNode; if (n != null && IsUserGroup(n)) n.BeginEdit(); });
@@ -858,6 +1107,8 @@ namespace RemoteAdmin
             list.Columns.Add("Mode", 70);
             list.Columns.Add("RDP port", 80);
             list.Columns.Add("Last connected", 125);
+            list.Columns.Add("Monitor", 60);
+            tree.NodeMouseDoubleClick += (s, e) => { if (IsUserGroup(e.Node)) EditGroup(); };
             list.DoubleClick += delegate { ConnectSelected(null); };
             list.SelectedIndexChanged += delegate { UpdateDetails(); };
             list.ItemDrag += delegate { var sel = Selected(); if (sel.Count > 0) list.DoDragDrop(sel, DragDropEffects.Move); };
@@ -874,6 +1125,10 @@ namespace RemoteAdmin
             lm.Items.Add(miConnect);
             lm.Items.Add("Connect as Admin  (mstsc /admin)", Icons.Shield(), delegate { ConnectSelected(true); });
             lm.Items.Add("Connect normal session", null, delegate { ConnectSelected(false); });
+            var miOnMon = new ToolStripMenuItem("Connect on monitor", Icons.Monitor(Color.FromArgb(60, 170, 80)));
+            miOnMon.DropDownItems.Add("(loading)");
+            miOnMon.DropDownOpening += delegate { FillMonitorMenu(miOnMon.DropDownItems, null, false, dev => ConnectSelected(null, dev)); };
+            lm.Items.Add(miOnMon);
             lm.Items.Add(new ToolStripSeparator());
             lm.Items.Add("Test RDP port", Icons.Refresh(), delegate { ProbeSelected(); });
             lm.Items.Add("Copy command line", null, delegate { CopyCommand(); });
@@ -986,16 +1241,18 @@ namespace RemoteAdmin
             list.Items.Clear();
             foreach (var s in items)
             {
+                var e = data.Effective(s);
                 var it = new ListViewItem(s.DisplayName) { Tag = s };
                 it.SubItems.Add(s.Host);
                 it.SubItems.Add(s.Port.ToString());
-                it.SubItems.Add(s.User);
+                it.SubItems.Add(e.User);
                 it.SubItems.Add(s.Group);
-                it.SubItems.Add(s.Admin ? "/admin" : "normal");
+                it.SubItems.Add((e.Admin ? "/admin" : "normal") + (s.InheritGroup && data.FindGroup(s.Group) != null ? " (group)" : ""));
                 it.SubItems.Add(ProbeText(s));
                 it.SubItems.Add(s.LastConnected == DateTime.MinValue ? "" : s.LastConnected.ToString("yyyy-MM-dd HH:mm"));
+                it.SubItems.Add(e.MultiMon ? "all" : Monitors.Find(e.Monitor) != null ? Monitors.Number(e.Monitor).ToString() : "");
                 it.ImageKey = ProbeKey(s);
-                if (s.Admin) it.SubItems[5].ForeColor = Color.DarkBlue;
+                if (e.Admin) it.SubItems[5].ForeColor = Color.DarkBlue;
                 it.UseItemStyleForSubItems = false;
                 int p = ProbeVal(s);
                 if (p == -1) it.SubItems[6].ForeColor = Color.Firebrick;
@@ -1040,9 +1297,11 @@ namespace RemoteAdmin
                 return;
             }
             if (sel.Count > 1) { details.Text = sel.Count + " servers selected."; return; }
-            var s = sel[0];
+            var s = data.Effective(sel[0]);
             var sb = new StringBuilder();
-            sb.AppendLine(s.DisplayName + "   [" + s.Address + "]");
+            bool fromGroup = sel[0].InheritGroup && data.FindGroup(sel[0].Group) != null;
+            sb.AppendLine(s.DisplayName + "   [" + s.Address + "]" + (fromGroup ? "   - settings from group \"" + s.Group + "\"" : ""));
+            sb.AppendLine("Monitor:  " + (s.MultiMon ? "all monitors (/multimon)" : Monitors.Describe(s.Monitor)));
             sb.AppendLine("User:     " + (s.User.Length == 0 ? "(prompt)" : s.User) + (Creds.Exists(s.Host) ? "   - password saved in Credential Manager" : ""));
             sb.AppendLine("Session:  " + (s.Admin ? "console / admin (/admin)" : "normal") + (s.FullScreen ? ", full screen" : "") + (s.MultiMon ? ", multimon" : "")
                 + (s.Width > 0 && s.Height > 0 ? ", " + s.Width + "x" + s.Height : ""));
@@ -1078,10 +1337,10 @@ namespace RemoteAdmin
         {
             var s = new ServerEntry();
             string g = CurrentGroup();
-            if (g != ALL && g != UNGROUPED) s.Group = g;
+            if (g != ALL && g != UNGROUPED) { s.Group = g; s.InheritGroup = data.FindGroup(g) != null; }
             string q = quickBox.Text.Trim();
             if (q.Length > 0) { string h; int p; if (Rdp.ParseAddress(q, out h, out p)) { s.Host = h; s.Port = p; } }
-            using (var d = new ServerDialog(s, AllGroups(), true))
+            using (var d = new ServerDialog(s, AllGroups(), data, true))
             {
                 if (d.ShowDialog(this) != DialogResult.OK) return;
                 data.Servers.Add(d.Result);
@@ -1114,12 +1373,11 @@ namespace RemoteAdmin
             var sel = Selected();
             if (sel.Count == 0)
             {
-                var n = tree.SelectedNode;
-                if (n != null && IsUserGroup(n)) n.BeginEdit();
+                EditGroup();
                 return;
             }
             var s = sel[0];
-            using (var d = new ServerDialog(s, AllGroups(), false))
+            using (var d = new ServerDialog(s, AllGroups(), data, false))
             {
                 if (d.ShowDialog(this) != DialogResult.OK) return;
                 int idx = data.Servers.IndexOf(s);
@@ -1176,7 +1434,8 @@ namespace RemoteAdmin
             string msg = "Delete group \"" + g + "\"?" + (c > 0 ? "\n\nIts " + c + " server(s) will be kept and moved to (no group)." : "");
             if (MessageBox.Show(this, msg, Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             data.Groups.RemoveAll(x => string.Equals(x, g, StringComparison.OrdinalIgnoreCase));
-            foreach (var s in data.Servers) if (string.Equals(s.Group, g, StringComparison.OrdinalIgnoreCase)) s.Group = "";
+            data.GroupOptions.RemoveAll(x => string.Equals(x.Name, g, StringComparison.OrdinalIgnoreCase));
+            foreach (var s in data.Servers) if (string.Equals(s.Group, g, StringComparison.OrdinalIgnoreCase)) { s.Group = ""; s.InheritGroup = false; }
             Save();
             RefreshTree(ALL);
         }
@@ -1191,6 +1450,7 @@ namespace RemoteAdmin
             for (int i = 0; i < data.Groups.Count; i++) if (string.Equals(data.Groups[i], old, StringComparison.OrdinalIgnoreCase)) data.Groups[i] = nn;
             if (!data.Groups.Contains(nn, StringComparer.OrdinalIgnoreCase)) data.Groups.Add(nn);
             foreach (var s in data.Servers) if (string.Equals(s.Group, old, StringComparison.OrdinalIgnoreCase)) s.Group = nn;
+            foreach (var gs in data.GroupOptions) if (string.Equals(gs.Name, old, StringComparison.OrdinalIgnoreCase)) gs.Name = nn;
             Save();
             BeginInvoke(new Action(() => RefreshTree(nn)));
         }
@@ -1207,19 +1467,88 @@ namespace RemoteAdmin
             stMsg.Text = items.Count + " server(s) moved to " + (g.Length == 0 ? "(no group)" : g);
         }
 
-        void ConnectSelected(bool? admin)
+        void ConnectSelected(bool? admin) { ConnectSelected(admin, null); }
+
+        // monitor: null = use settings, "" = default, device name = this monitor only for this launch
+        void ConnectSelected(bool? admin, string monitor)
         {
             var sel = Selected();
             if (sel.Count == 0) { if (quickBox.Text.Trim().Length > 0) QuickConnect(); return; }
             if (sel.Count > 5 && MessageBox.Show(this, "Open " + sel.Count + " Remote Desktop windows?", Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             foreach (var s in sel)
             {
-                var c = s.Clone();
+                var c = data.Effective(s);
                 if (admin.HasValue) c.Admin = admin.Value;
+                if (monitor != null) { c.Monitor = monitor; c.MultiMon = false; }
                 if (Launch(c)) s.LastConnected = DateTime.Now;
             }
             Save();
             RefreshList();
+        }
+
+        // ---------------- group settings
+        void EditGroup()
+        {
+            var n = tree.SelectedNode;
+            if (n == null || !IsUserGroup(n)) { stMsg.Text = "Select a group (folder) on the left first."; return; }
+            string name = (string)n.Tag;
+            var current = data.FindGroup(name) ?? new GroupSettings { Name = name };
+            var members = data.Servers.Where(s => string.Equals(s.Group, name, StringComparison.OrdinalIgnoreCase)).ToList();
+            using (var d = new GroupDialog(current, members.Count, members.Count(s => s.InheritGroup)))
+            {
+                if (d.ShowDialog(this) != DialogResult.OK) return;
+                data.GroupOptions.RemoveAll(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase));
+                data.GroupOptions.Add(d.Result);
+                foreach (var s in members) s.InheritGroup = d.ApplyToAll;
+                int saved = 0;
+                if (d.Password != null)
+                {
+                    foreach (var s in members)
+                    {
+                        try { Creds.Save(s.Host, d.Result.User, d.Password); saved++; }
+                        catch (Exception ex) { MessageBox.Show(this, "Could not save password for " + s.Host + ": " + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning); break; }
+                    }
+                }
+                Save();
+                RefreshList();
+                stMsg.Text = "Group \"" + name + "\" saved" + (d.ApplyToAll ? ", used by " + members.Count + " server(s)" : "") + (saved > 0 ? ", password stored for " + saved + " server(s)" : "") + ".";
+            }
+        }
+
+        // fills a menu with "Default" + one item per monitor; click -> action(device)
+        void FillMonitorMenu(ToolStripItemCollection items, string current, bool withDefault, Action<string> pick)
+        {
+            items.Clear();
+            if (withDefault)
+            {
+                var d = new ToolStripMenuItem("Default (whatever Windows picks)", null, delegate { pick(""); });
+                d.Checked = string.IsNullOrEmpty(current);
+                items.Add(d);
+                items.Add(new ToolStripSeparator());
+            }
+            foreach (var s in Monitors.Sorted())
+            {
+                string dev = s.DeviceName;
+                var it = new ToolStripMenuItem(Monitors.Label(s), Icons.Monitor(s.Primary ? Color.FromArgb(70, 130, 200) : Color.FromArgb(60, 170, 80)), delegate { pick(dev); });
+                it.Checked = string.Equals(current, dev, StringComparison.OrdinalIgnoreCase);
+                items.Add(it);
+            }
+        }
+
+        void SetDefaultMonitor(string dev)
+        {
+            data.DefaultMonitor = dev;
+            Save();
+            UpdateMonitorButton();
+            RefreshList();
+            stMsg.Text = "Remote Desktop windows will open on: " + Monitors.Describe(dev);
+        }
+
+        void UpdateMonitorButton()
+        {
+            int n = Monitors.Number(data.DefaultMonitor);
+            monitorButton.Text = n > 0 ? "Monitor " + n : "Monitor: auto";
+            monitorButton.ToolTipText = "Monitor where Remote Desktop opens by default (servers can override)\nNow: " + Monitors.Describe(data.DefaultMonitor);
         }
 
         bool Launch(ServerEntry s)
@@ -1247,7 +1576,7 @@ namespace RemoteAdmin
                 return;
             }
             var existing = data.Servers.FirstOrDefault(x => string.Equals(x.Host, h, StringComparison.OrdinalIgnoreCase) && x.Port == p);
-            var s = existing != null ? existing.Clone() : new ServerEntry { Host = h, Port = p };
+            var s = existing != null ? data.Effective(existing) : data.Effective(new ServerEntry { Host = h, Port = p });
             s.Admin = quickAdmin.Checked;
             if (Launch(s) && existing != null) { existing.LastConnected = DateTime.Now; Save(); RefreshList(); }
         }
