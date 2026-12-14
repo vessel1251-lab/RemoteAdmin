@@ -14,6 +14,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
+using System.Xml;
 using System.Xml.Serialization;
 
 [assembly: AssemblyTitle("RemoteAdmin")]
@@ -116,6 +117,80 @@ namespace RemoteAdmin
             using (var fs = File.Create(tmp)) xs.Serialize(fs, d);
             if (File.Exists(path)) File.Delete(path);
             File.Move(tmp, path);
+        }
+    }
+
+    // ------------------------------------------------- RDCMan (.rdg) import
+    public static class RdgImport
+    {
+        // .rdg files RDCMan remembers in its settings (files it had open)
+        public static List<string> KnownFiles()
+        {
+            var r = new List<string>();
+            try
+            {
+                string s = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "Microsoft\\Remote Desktop Connection Manager\\RDCMan.settings");
+                if (!File.Exists(s)) return r;
+                var doc = new XmlDocument();
+                doc.Load(s);
+                foreach (XmlNode n in doc.SelectNodes("//item"))
+                {
+                    string p = n.InnerText.Trim();
+                    if (p.EndsWith(".rdg", StringComparison.OrdinalIgnoreCase) && File.Exists(p) && !r.Contains(p)) r.Add(p);
+                }
+            }
+            catch { }
+            return r;
+        }
+
+        public static List<ServerEntry> Parse(string path, List<string> groups)
+        {
+            var doc = new XmlDocument();
+            doc.Load(path);
+            var file = doc.SelectSingleNode("/RDCMan/file");
+            if (file == null) throw new InvalidDataException("Not an RDCMan file: " + path);
+            var result = new List<ServerEntry>();
+            string root = Text(file, "properties/name");
+            if (root.Length == 0) root = Path.GetFileNameWithoutExtension(path);
+            Walk(file, root, result, groups);
+            return result;
+        }
+
+        static void Walk(XmlNode node, string group, List<ServerEntry> result, List<string> groups)
+        {
+            if (!groups.Contains(group)) groups.Add(group);
+            foreach (XmlNode c in node.ChildNodes)
+            {
+                if (c.Name == "group")
+                {
+                    string g = Text(c, "properties/name");
+                    Walk(c, g.Length == 0 ? group : g, result, groups);
+                }
+                else if (c.Name == "server")
+                {
+                    var s = new ServerEntry();
+                    s.Host = Text(c, "properties/name");
+                    if (s.Host.Length == 0) continue;
+                    string display = Text(c, "properties/displayName");
+                    s.Name = display == s.Host ? "" : display;
+                    s.Notes = Text(c, "properties/comment");
+                    int port;
+                    if (int.TryParse(Text(c, "connectionSettings/port"), out port) && port > 0) s.Port = port;
+                    string user = Text(c, "logonCredentials/userName");
+                    string domain = Text(c, "logonCredentials/domain");
+                    if (user.Length > 0) s.User = domain.Length > 0 && !user.Contains("\\") ? domain + "\\" + user : user;
+                    s.Group = group;
+                    s.Admin = true;
+                    result.Add(s);
+                }
+            }
+        }
+
+        static string Text(XmlNode n, string xpath)
+        {
+            var x = n.SelectSingleNode(xpath);
+            return x == null ? "" : x.InnerText.Trim();
         }
     }
 
@@ -660,6 +735,7 @@ namespace RemoteAdmin
             var file = new ToolStripMenuItem("&File");
             file.DropDownItems.Add(new ToolStripMenuItem("&Import...", null, delegate { ImportFile(); }));
             file.DropDownItems.Add(new ToolStripMenuItem("&Export...", null, delegate { ExportFile(); }));
+            file.DropDownItems.Add(new ToolStripMenuItem("Import from &RDCMan (.rdg)...", null, delegate { ImportRdcman(); }));
             file.DropDownItems.Add(new ToolStripMenuItem("Import from &.rdp files...", null, delegate { ImportRdp(); }));
             file.DropDownItems.Add(new ToolStripSeparator());
             file.DropDownItems.Add(new ToolStripMenuItem("Open data &folder", null, delegate { Process.Start("explorer.exe", "/select,\"" + Storage.FilePath + "\""); }));
@@ -1268,6 +1344,42 @@ namespace RemoteAdmin
                     stMsg.Text = "Imported " + added + " new server(s).";
                 }
                 catch (Exception ex) { MessageBox.Show(this, "Import failed: " + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Error); }
+            }
+        }
+
+        void ImportRdcman()
+        {
+            var known = RdgImport.KnownFiles();
+            using (var d = new OpenFileDialog { Filter = "RDCMan files (*.rdg)|*.rdg", Multiselect = true, Title = "Import from RDCMan" })
+            {
+                if (known.Count > 0)
+                {
+                    d.InitialDirectory = Path.GetDirectoryName(known[0]);
+                    d.FileName = Path.GetFileName(known[0]);
+                }
+                else d.InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+                if (d.ShowDialog(this) != DialogResult.OK) return;
+                int added = 0, skipped = 0;
+                foreach (var f in d.FileNames)
+                {
+                    try
+                    {
+                        var groups = new List<string>();
+                        foreach (var s in RdgImport.Parse(f, groups))
+                        {
+                            if (data.Servers.Any(x => string.Equals(x.Host, s.Host, StringComparison.OrdinalIgnoreCase) && x.Port == s.Port)) { skipped++; continue; }
+                            data.Servers.Add(s); added++;
+                        }
+                        foreach (var g in groups) if (!data.Groups.Contains(g, StringComparer.OrdinalIgnoreCase)) data.Groups.Add(g);
+                    }
+                    catch (Exception ex)
+                    {
+                        MessageBox.Show(this, "Could not read " + f + ":\n" + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+                }
+                Save(); RefreshTree(ALL);
+                stMsg.Text = "RDCMan import: " + added + " added, " + skipped + " already in the list.";
+                if (added > 0) ProbeAll();
             }
         }
 

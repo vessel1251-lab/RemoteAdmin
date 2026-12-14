@@ -17,6 +17,8 @@ cd RemoteAdmin
 .\RemoteAdmin.exe
 ```
 
+Усі команди нижче виконуйте з теки `RemoteAdmin` (після `cd RemoteAdmin`).
+
 Якщо Windows показує «Windows захистила ваш ПК» — **Докладніше → Усе одно запустити** (програма не підписана).
 
 ### Оновлення
@@ -38,13 +40,16 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 ## Перенесення серверів з RDCMan
 
-Закрийте RemoteAdmin і виконайте:
+У програмі: **File → Import from RDCMan (.rdg)...** Вікно одразу відкриває файл, який
+пам'ятає RDCMan на цьому ПК (або тека «Документи»). Можна вибрати кілька `.rdg`.
+Сервери, що вже є у списку, пропускаються.
+
+Те саме скриптом (RemoteAdmin має бути закритий; команду виконувати **з теки `RemoteAdmin`**):
 
 ```powershell
+cd RemoteAdmin
 powershell -ExecutionPolicy Bypass -File .\import-rdcman.ps1 -Rdg "C:\шлях\до\файлу.rdg"
 ```
-
-Скрипт додає сервери з усіх груп `.rdg` у `RemoteAdmin.xml`, пропускаючи ті, що вже є.
 
 ## Гарячі клавіші
 
