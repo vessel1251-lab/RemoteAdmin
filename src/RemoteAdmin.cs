@@ -913,6 +913,7 @@ namespace RemoteAdmin
             Font = new Font("Segoe UI", 9f);
             Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             KeyPreview = true;
+            using (var g = CreateGraphics()) dpiScale = g.DpiX / 96f;
 
             Storage.Resolve();
             try { data = Storage.Load(Storage.FilePath); }
@@ -946,15 +947,22 @@ namespace RemoteAdmin
                 Location = new Point(data.WinX, data.WinY);
             }
             else StartPosition = FormStartPosition.CenterScreen;
-            Size = new Size(Math.Max(640, data.WinW), Math.Max(400, data.WinH));
+            MinimumSize = new Size(Px(560), Px(340));
+            Size = new Size(Math.Max(Px(560), data.WinW), Math.Max(Px(340), data.WinH));
             if (data.WinMax) WindowState = FormWindowState.Maximized;
 
             Load += delegate
             {
-                split.SplitterDistance = Math.Max(120, Math.Min(500, data.Splitter));
+                split.SplitterDistance = Math.Max(Px(110), Math.Min(Px(500), data.Splitter));
+                SetCue(quickBox, "Quick connect: host or IP");
+                SetCue(filterBox, "Filter");
+                FitPanels();
+                FitColumns();
+                AdaptToolbar();
             };
             Shown += delegate
             {
+                AdaptToolbar();
                 RefreshTree(ALL);
                 list.Focus();
                 ProbeAll();
@@ -1020,8 +1028,10 @@ namespace RemoteAdmin
             ts.Items.Add(new ToolStripButton("", Icons.Edit(), delegate { EditSelected(); }) { ToolTipText = "Properties (F2)" });
             ts.Items.Add(new ToolStripButton("", Icons.Delete(), delegate { DeleteSelected(); }) { ToolTipText = "Delete (Del)" });
             ts.Items.Add(new ToolStripSeparator());
-            ts.Items.Add(new ToolStripButton("Connect", Icons.Connect(), delegate { ConnectSelected(null); }) { ToolTipText = "Connect with the server's settings (Enter)" });
-            ts.Items.Add(new ToolStripButton("/admin", Icons.Shield(), delegate { ConnectSelected(true); }) { ToolTipText = "Connect with mstsc /admin (Ctrl+Enter)" });
+            btnConnect = new ToolStripButton("Connect", Icons.Connect(), delegate { ConnectSelected(null); }) { ToolTipText = "Connect with the server's settings (Enter)" };
+            btnAdmin = new ToolStripButton("/admin", Icons.Shield(), delegate { ConnectSelected(true); }) { ToolTipText = "Connect with mstsc /admin (Ctrl+Enter)" };
+            ts.Items.Add(btnConnect);
+            ts.Items.Add(btnAdmin);
             ts.Items.Add(new ToolStripButton("", Icons.Refresh(), delegate { ProbeAll(); }) { ToolTipText = "Test RDP port on all servers (Ctrl+F5)" });
             monitorButton.Image = Icons.Monitor(Color.FromArgb(60, 170, 80));
             monitorButton.DropDownOpening += delegate { FillMonitorMenu(monitorButton.DropDownItems, data.DefaultMonitor, true, SetDefaultMonitor); };
@@ -1029,17 +1039,22 @@ namespace RemoteAdmin
             UpdateMonitorButton();
             ts.Items.Add(monitorButton);
             ts.Items.Add(new ToolStripSeparator());
-            ts.Items.Add(new ToolStripLabel("Quick connect:"));
+            lblQuick = new ToolStripLabel("Quick connect:");
+            ts.Items.Add(lblQuick);
+            quickBox.AutoSize = false;
             quickBox.Width = 170; quickBox.ToolTipText = "host, host:port or IP - press Enter";
             quickBox.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; QuickConnect(); } };
             ts.Items.Add(quickBox);
             quickAdmin = new ToolStripButton("/admin") { CheckOnClick = true, Checked = data.QuickAdmin, ToolTipText = "Use /admin for quick connect", DisplayStyle = ToolStripItemDisplayStyle.Text };
             quickAdmin.CheckedChanged += delegate { data.QuickAdmin = quickAdmin.Checked; Save(); };
             ts.Items.Add(quickAdmin);
-            ts.Items.Add(new ToolStripButton("Go", Icons.Connect(), delegate { QuickConnect(); }));
+            btnGo = new ToolStripButton("Go", Icons.Connect(), delegate { QuickConnect(); }) { ToolTipText = "Quick connect (Enter)" };
+            ts.Items.Add(btnGo);
 
             var filterLbl = new ToolStripLabel("Filter:") { Alignment = ToolStripItemAlignment.Right };
+            lblFilter = filterLbl;
             filterBox.Alignment = ToolStripItemAlignment.Right;
+            filterBox.AutoSize = false;
             filterBox.Width = 140; filterBox.ToolTipText = "Filter by name, host, user (Ctrl+F)";
             filterBox.TextChanged += delegate { RefreshList(); };
             filterBox.KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) { filterBox.Text = ""; list.Focus(); } else if (e.KeyCode == Keys.Down) { list.Focus(); } };
@@ -1047,7 +1062,128 @@ namespace RemoteAdmin
             ts.Items.Add(filterLbl);
             Controls.Add(ts);
             toolStrip = ts;
+            ts.SizeChanged += delegate { AdaptToolbar(); };
         }
+
+        // ---------------- responsive layout
+        ToolStripButton btnConnect, btnAdmin, btnGo;
+        ToolStripLabel lblQuick, lblFilter;
+        float dpiScale = 1f;
+        bool adapting;
+        int detailsHeight = -1;
+
+        int Px(int v) { return (int)(v * dpiScale); }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
+
+        static void SetCue(ToolStripTextBox box, string text)
+        {
+            // grey hint text shown while the box is empty (EM_SETCUEBANNER)
+            SendMessage(box.TextBox.Handle, 0x1501, (IntPtr)1, text);
+        }
+
+        int ItemWidth(ToolStripItem it)
+        {
+            if (!it.Available) return 0;
+            if (it is ToolStripTextBox) return 0; // sized separately
+            return it.GetPreferredSize(Size.Empty).Width + it.Margin.Horizontal;
+        }
+
+        // shrink the toolbar step by step instead of pushing items into the overflow menu:
+        // 1) full labels, 2) no "Quick connect:" / "Filter:" labels (grey hints instead), 3) icon-only buttons
+        void AdaptToolbar()
+        {
+            if (toolStrip == null || adapting || !IsHandleCreated) return;
+            adapting = true;
+            toolStrip.SuspendLayout();
+            try
+            {
+                int avail = toolStrip.ClientSize.Width - toolStrip.Padding.Horizontal - Px(14);
+                int minBoxes = Px(110) + Px(80) + quickBox.Margin.Horizontal + filterBox.Margin.Horizontal;
+                int stage, fixedW = 0;
+                for (stage = 0; stage < 3; stage++)
+                {
+                    ApplyToolbarStage(stage);
+                    fixedW = 0;
+                    foreach (ToolStripItem it in toolStrip.Items) fixedW += ItemWidth(it);
+                    if (fixedW + minBoxes <= avail) break;
+                }
+                if (stage == 3) stage = 2;
+                int free = Math.Max(0, avail - fixedW - quickBox.Margin.Horizontal - filterBox.Margin.Horizontal);
+                int q = Math.Max(Px(80), Math.Min(Px(240), free * 55 / 100));
+                int f = Math.Max(Px(60), Math.Min(Px(200), free - q));
+                quickBox.Width = q;
+                filterBox.Width = f;
+            }
+            finally
+            {
+                toolStrip.ResumeLayout();
+                adapting = false;
+            }
+        }
+
+        void ApplyToolbarStage(int stage)
+        {
+            lblQuick.Available = stage == 0;
+            lblFilter.Available = stage == 0;
+            var style = stage >= 2 ? ToolStripItemDisplayStyle.Image : ToolStripItemDisplayStyle.ImageAndText;
+            btnConnect.DisplayStyle = style; btnAdmin.DisplayStyle = style; btnGo.DisplayStyle = style; monitorButton.DisplayStyle = style;
+        }
+
+        // columns: minimum width and share of the extra space
+        static readonly int[] ColMin = { 110, 100, 48, 100, 70, 75, 85, 115, 60 };
+        static readonly int[] ColWeight = { 30, 25, 0, 22, 10, 6, 7, 0, 0 };
+        // when the list is too narrow these columns are hidden first (Monitor, Last connected, Group, Port, Mode)
+        static readonly int[] ColHideOrder = { 8, 7, 4, 2, 5 };
+
+        void FitColumns()
+        {
+            if (adapting || list.Columns.Count != ColMin.Length) return;
+            adapting = true;
+            try
+            {
+                int avail = list.ClientSize.Width - 2;
+                var hidden = new bool[ColMin.Length];
+                int minSum = 0, wSum = 0;
+                for (int i = 0; i < ColMin.Length; i++) minSum += Px(ColMin[i]);
+                foreach (int h in ColHideOrder)
+                {
+                    if (minSum <= avail) break;
+                    hidden[h] = true; minSum -= Px(ColMin[h]);
+                }
+                for (int i = 0; i < ColMin.Length; i++) if (!hidden[i]) wSum += ColWeight[i];
+                int extra = Math.Max(0, avail - minSum);
+                int used = 0, last = -1;
+                list.BeginUpdate();
+                for (int i = 0; i < ColMin.Length; i++)
+                {
+                    int w = hidden[i] ? 0 : Px(ColMin[i]) + (wSum > 0 ? extra * ColWeight[i] / wSum : 0);
+                    list.Columns[i].Width = w;
+                    used += w;
+                    if (ColWeight[i] > 0 && !hidden[i]) last = i;
+                }
+                // give rounding leftovers to the last stretchable column so there is no gap on the right
+                if (extra > 0 && last >= 0 && used < avail) list.Columns[last].Width += avail - used;
+                list.EndUpdate();
+            }
+            finally { adapting = false; }
+        }
+
+        // keeps the details pane at the height the user chose, but never more than a third of the space
+        void FitPanels()
+        {
+            if (rightSplit.Height <= 0 || split.Width <= 0) return;
+            if (detailsHeight < 0) detailsHeight = Px(110);
+            int maxDetails = Math.Max(Px(50), rightSplit.Height / 3);
+            int h = Math.Max(Px(50), Math.Min(detailsHeight, maxDetails));
+            int dist = rightSplit.Height - h - rightSplit.SplitterWidth;
+            if (dist > rightSplit.Panel1MinSize && dist != rightSplit.SplitterDistance) { inPanelFit = true; rightSplit.SplitterDistance = dist; inPanelFit = false; }
+
+            int maxTree = Math.Max(Px(110), split.Width * 35 / 100);
+            if (split.SplitterDistance > maxTree) split.SplitterDistance = maxTree;
+        }
+        bool inPanelFit;
 
         void BuildBody()
         {
@@ -1155,7 +1291,14 @@ namespace RemoteAdmin
             Controls.Add(split);
             split.BringToFront();
 
-            Load += delegate { rightSplit.SplitterDistance = Math.Max(100, rightSplit.Height - 130); };
+            rightSplit.Panel1MinSize = 40;
+            rightSplit.Panel2MinSize = 40;
+            split.Panel1MinSize = 100;
+            split.Panel2MinSize = 250;
+            rightSplit.SplitterMoved += delegate { if (!inPanelFit && rightSplit.Height > 0) detailsHeight = rightSplit.Height - rightSplit.SplitterDistance - rightSplit.SplitterWidth; };
+            rightSplit.SizeChanged += delegate { FitPanels(); };
+            split.SizeChanged += delegate { FitPanels(); };
+            list.ClientSizeChanged += delegate { FitColumns(); };
         }
 
         void BuildStatus()
