@@ -143,6 +143,38 @@ namespace RemoteAdmin
             return "Monitor " + Number(s.DeviceName) + "  (" + s.Bounds.Width + "x" + s.Bounds.Height + (s.Primary ? ", main" : "") + ")";
         }
 
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct DEVMODE
+        {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+            public short dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
+            public int dmFields, dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
+            public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+            public short dmLogPixels;
+            public int dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
+            public int dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
+        }
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern bool EnumDisplaySettings(string device, int mode, ref DEVMODE dm);
+
+        // real pixel rectangle of a monitor on the desktop (independent of Windows scaling)
+        public static Rectangle PhysicalBounds(Screen s)
+        {
+            var dm = new DEVMODE();
+            dm.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+            if (EnumDisplaySettings(s.DeviceName, -1 /*ENUM_CURRENT_SETTINGS*/, ref dm) && dm.dmPelsWidth > 0)
+                return new Rectangle(dm.dmPositionX, dm.dmPositionY, dm.dmPelsWidth, dm.dmPelsHeight);
+            return s.Bounds;
+        }
+
+        // which monitor (physical coordinates) holds this point
+        public static Screen FromPhysicalPoint(Point p)
+        {
+            foreach (var s in Screen.AllScreens) if (PhysicalBounds(s).Contains(p)) return s;
+            return null;
+        }
+
         // big number on each given screen for a few seconds (like Windows "Identify")
         public static void Identify(IEnumerable<Screen> screens, Func<Screen, string> caption)
         {
@@ -411,7 +443,8 @@ namespace RemoteAdmin
                     sb.AppendLine("full address:s:" + s.Address);
                     if (!string.IsNullOrEmpty(s.User)) sb.AppendLine("username:s:" + s.User);
                     sb.AppendLine("screen mode id:i:" + (s.FullScreen ? 2 : 1));
-                    if (screen != null) sb.AppendLine("winposstr:s:" + WindowPos(screen.WorkingArea, s));
+                    // physical pixels: correct even when monitors use different scaling (100% / 125% / 150%)
+                    if (screen != null) sb.AppendLine("winposstr:s:" + WindowPos(Monitors.PhysicalBounds(screen), s));
                     if (s.Width > 0 && s.Height > 0)
                     {
                         sb.AppendLine("desktopwidth:i:" + s.Width);
@@ -429,8 +462,13 @@ namespace RemoteAdmin
                 a.Add("/v:" + s.Address);
             }
             if (s.Admin) a.Add("/admin");
-            if (s.FullScreen) a.Add("/f");
-            if (s.Width > 0 && s.Height > 0 && !s.FullScreen) { a.Add("/w:" + s.Width); a.Add("/h:" + s.Height); }
+            // with a target monitor, full screen and size come only from the .rdp file:
+            // /f, /w, /h on the command line make mstsc ignore the window position and open on the main monitor
+            if (screen == null)
+            {
+                if (s.FullScreen) a.Add("/f");
+                if (s.Width > 0 && s.Height > 0 && !s.FullScreen) { a.Add("/w:" + s.Width); a.Add("/h:" + s.Height); }
+            }
             if (s.MultiMon) a.Add("/multimon");
             if (s.Public) a.Add("/public");
             return string.Join(" ", a.ToArray());
@@ -439,8 +477,8 @@ namespace RemoteAdmin
         // "0,showCmd,left,top,right,bottom": mstsc opens (and goes full screen) on the monitor holding this rectangle
         static string WindowPos(Rectangle area, ServerEntry s)
         {
-            int w = s.Width > 0 && s.Height > 0 && !s.FullScreen ? s.Width + 16 : area.Width * 4 / 5;
-            int h = s.Width > 0 && s.Height > 0 && !s.FullScreen ? s.Height + 39 : area.Height * 4 / 5;
+            int w = s.Width > 0 && s.Height > 0 && !s.FullScreen ? s.Width + 16 : area.Width * 3 / 4;
+            int h = s.Width > 0 && s.Height > 0 && !s.FullScreen ? s.Height + 39 : area.Height * 3 / 4;
             w = Math.Min(w, area.Width); h = Math.Min(h, area.Height);
             int l = area.X + (area.Width - w) / 2, t = area.Y + (area.Height - h) / 2;
             return "0,1," + l + "," + t + "," + (l + w) + "," + (t + h);
@@ -1893,25 +1931,82 @@ namespace RemoteAdmin
             if (proc == null) return;
             string expected = !s.MultiMon && Monitors.Find(s.Monitor) != null ? s.Monitor : null;
             string name = s.DisplayName;
-            SetVerify("Checking monitor for " + name + "...", SystemColors.GrayText);
-            ThreadPool.QueueUserWorkItem(delegate
+            var target = expected == null ? null : Monitors.Find(expected);
+            SetVerify(target != null ? "Waiting for " + name + " to open on " + Monitors.Describe(expected) + "..." : "", SystemColors.GrayText);
+            var th = new Thread(delegate()
             {
+                // work in real pixels for every monitor, whatever their Windows scaling
+                try { SetThreadDpiAwarenessContext((IntPtr)(-4)); } catch (EntryPointNotFoundException) { }
                 IntPtr h = IntPtr.Zero;
                 var sw = Stopwatch.StartNew();
-                // wait up to 3 minutes: the window appears only after the user logs in
-                while (sw.Elapsed.TotalSeconds < 180)
+                // the session window becomes visible only after logging in: wait up to 5 minutes
+                while (sw.Elapsed.TotalSeconds < 300)
                 {
                     try { if (proc.HasExited) { UI(() => SetVerify("", SystemColors.ControlText)); return; } } catch { return; }
                     h = FindRdpWindow(proc.Id);
                     if (h != IntPtr.Zero) break;
-                    Thread.Sleep(400);
+                    Thread.Sleep(100);
                 }
                 if (h == IntPtr.Zero) { UI(() => SetVerify("Could not find the window of " + name + " to check the monitor", Color.DarkOrange)); return; }
-                Thread.Sleep(1500); // let it finish going full screen
+
+                if (target == null)
+                {
+                    Thread.Sleep(1000);
+                    var on = MonitorOf(h);
+                    if (on != null) UI(() => SetVerify(name + " opened on Monitor " + Monitors.Number(on.DeviceName), SystemColors.ControlText));
+                    return;
+                }
+
+                // keep it on the target monitor while mstsc settles (it may switch to full screen a moment later)
+                int moves = 0;
+                var settle = Stopwatch.StartNew();
+                while (settle.Elapsed.TotalSeconds < 8 && IsWindow(h))
+                {
+                    var on = MonitorOf(h);
+                    if (on != null && !string.Equals(on.DeviceName, target.DeviceName, StringComparison.OrdinalIgnoreCase) && moves < 5)
+                    {
+                        MoveToMonitor(h, on, target);
+                        moves++;
+                    }
+                    Thread.Sleep(on != null && string.Equals(on.DeviceName, target.DeviceName, StringComparison.OrdinalIgnoreCase) ? 400 : 150);
+                }
                 if (!IsWindow(h)) return;
-                var screen = Screen.FromHandle(h);
-                UI(() => ReportMonitor(h, name, screen, expected));
+                var final = MonitorOf(h);
+                string tn = "Monitor " + Monitors.Number(target.DeviceName);
+                bool ok = final != null && string.Equals(final.DeviceName, target.DeviceName, StringComparison.OrdinalIgnoreCase);
+                if (ok && moves == 0) UI(() => SetVerify("✓ " + name + " opened on " + tn, Color.ForestGreen));
+                else if (ok) UI(() => SetVerify("✓ " + name + " is on " + tn + " (moved automatically)", Color.ForestGreen));
+                else UI(() => SetVerify("✗ " + name + " could not be moved to " + tn, Color.Firebrick));
             });
+            th.IsBackground = true;
+            th.Start();
+        }
+
+        [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr ctx);
+
+        // monitor holding the centre of the window (physical pixels)
+        static Screen MonitorOf(IntPtr h)
+        {
+            RECT rc;
+            if (!GetWindowRect(h, out rc)) return null;
+            return Monitors.FromPhysicalPoint(new Point((rc.Left + rc.Right) / 2, (rc.Top + rc.Bottom) / 2));
+        }
+
+        // full-screen windows fill the target monitor; normal windows keep their size and are centred
+        static void MoveToMonitor(IntPtr h, Screen from, Screen to)
+        {
+            RECT rc;
+            if (!GetWindowRect(h, out rc)) return;
+            var src = Monitors.PhysicalBounds(from);
+            var dst = Monitors.PhysicalBounds(to);
+            int w = rc.Right - rc.Left, hh = rc.Bottom - rc.Top;
+            bool full = w >= src.Width && hh >= src.Height;
+            if (full) SetWindowPos(h, IntPtr.Zero, dst.X, dst.Y, dst.Width, dst.Height, 0x0004 | 0x0010 /*NOZORDER|NOACTIVATE*/);
+            else
+            {
+                w = Math.Min(w, dst.Width); hh = Math.Min(hh, dst.Height);
+                SetWindowPos(h, IntPtr.Zero, dst.X + (dst.Width - w) / 2, dst.Y + (dst.Height - hh) / 2, w, hh, 0x0004 | 0x0010);
+            }
         }
 
         void UI(Action a)
@@ -1925,33 +2020,6 @@ namespace RemoteAdmin
             stVerify.ForeColor = c;
         }
 
-        void ReportMonitor(IntPtr h, string name, Screen actual, string expected)
-        {
-            string act = "Monitor " + Monitors.Number(actual.DeviceName);
-            if (expected == null) { SetVerify(name + " opened on " + act, SystemColors.ControlText); return; }
-            if (string.Equals(actual.DeviceName, expected, StringComparison.OrdinalIgnoreCase))
-            {
-                SetVerify("✓ " + name + " opened on " + act + " as set", Color.ForestGreen);
-                return;
-            }
-            string exp = "Monitor " + Monitors.Number(expected);
-            SetVerify("✗ " + name + " opened on " + act + ", expected " + exp, Color.Firebrick);
-            var r = MessageBox.Show(this, name + " opened on " + act + ", but it is set to open on " + exp + ".\n\nMove the Remote Desktop window to " + exp + " now?",
-                "Wrong monitor", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
-            if (r != DialogResult.Yes || !IsWindow(h)) return;
-            var target = Monitors.Find(expected);
-            RECT rc;
-            if (target == null || !GetWindowRect(h, out rc)) return;
-            // keep the window's position relative to its monitor; full-screen windows fill the target monitor
-            var src = actual.Bounds; var dst = target.Bounds;
-            int w = rc.Right - rc.Left, hh = rc.Bottom - rc.Top;
-            bool full = w >= src.Width && hh >= src.Height;
-            if (full) { w = dst.Width; hh = dst.Height; }
-            int x = full ? dst.X : dst.X + Math.Max(0, Math.Min(rc.Left - src.X, dst.Width - w));
-            int y = full ? dst.Y : dst.Y + Math.Max(0, Math.Min(rc.Top - src.Y, dst.Height - hh));
-            SetWindowPos(h, IntPtr.Zero, x, y, Math.Min(w, dst.Width), Math.Min(hh, dst.Height), 0x0004 /*NOZORDER*/);
-            SetVerify("✓ " + name + " moved to " + exp, Color.ForestGreen);
-        }
 
         void SetDefaultMonitor(string dev)
         {
